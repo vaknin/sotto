@@ -27,8 +27,9 @@ pub enum Press {
     Nothing,
     #[serde(rename = "enter")]
     Enter,
-    #[serde(rename = "ctrl+enter")]
-    CtrlEnter,
+    /// Enter, and a program that joined is done with what was answered. Any other gets Enter alone.
+    #[serde(rename = "enter+done")]
+    EnterDone,
 }
 
 /// What a program is told of a dictation.
@@ -69,6 +70,9 @@ pub enum Said {
     /// The place is gone; the history has the text.
     Dropped(u64),
     Again(u64),
+    /// Its place is on the screen, or no longer is.
+    Shown(u64),
+    Hidden(u64),
     Stop(u64),
 }
 
@@ -81,6 +85,8 @@ pub fn said(line: &str) -> Option<Said> {
         "dropped" => Said::Dropped(id),
         "again" => Said::Again(id),
         "stop" => Said::Stop(id),
+        "shown" => Said::Shown(id),
+        "hidden" => Said::Hidden(id),
         _ => return None,
     })
 }

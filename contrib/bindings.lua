@@ -14,7 +14,7 @@ end
 hl.bind("ALT + SPACE", sotto(), { description = "Sotto: keep Alt+Space from opening menus", non_consuming = true })
 -- ALT + RETURN overrides tmux's M-Enter split.
 hl.bind("ALT + RETURN", sotto("send"), { description = "Sotto: dictate, or stop and send" })
-hl.bind("CTRL + ALT + RETURN", sotto("send-all"), { description = "Sotto: dictate, or stop and send with Ctrl+Enter" })
+hl.bind("CTRL + ALT + RETURN", sotto("send-done"), { description = "Sotto: dictate, or stop, send and be done with it" })
 hl.bind("ALT + ESCAPE", sotto("cancel"), { description = "Sotto: cancel" })
 o.bind("SUPER + ALT + H", "Sotto: earlier dictations", sotto_bin .. " history")
 -- Hyprland can miss the release of a held key when another key was pressed meanwhile, so

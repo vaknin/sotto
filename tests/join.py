@@ -50,6 +50,7 @@ pcm = open(open('{T}/says').read().strip(), 'rb').read()[44:]
 out, at, start = sys.stdout.buffer, 0, time.time()
 while True:
     b = pcm[at:at + 1024]
+    if os.path.exists('{T}/dead'): b = bytes(1024)
     b += b''.join(random.randint(-20, 20).to_bytes(2, 'little', signed=True) for _ in range((1024 - len(b)) // 2))
     at += 1024
     out.write(b); out.flush()
@@ -61,6 +62,7 @@ while True:
     open(T + '/sway', 'w').write('xwayland disable\n')
     procs.append(subprocess.Popen(['sway', '-c', T + '/sway'], env=env, stdout=subprocess.DEVNULL, stderr=open(T + '/sway.log', 'w')))
     threading.Thread(target=hyprland, daemon=True).start()
+    threading.Thread(target=hyprland_events, daemon=True).start()
     for _ in range(100):
         found = [f for f in os.listdir(RUN) if f.startswith('wayland-') and not f.endswith('.lock')]
         if found: break
@@ -82,6 +84,35 @@ def hyprland():
             # The window in front takes the paste.
             if "key='V'" in q: subprocess.Popen(['wl-paste', '-n'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         c.sendall(a.encode()); c.close()
+
+
+LISTENERS = []
+def hyprland_events():
+    s = socket.socket(socket.AF_UNIX); s.bind(RUN + '/hypr/x/.socket2.sock'); s.listen()
+    while True: LISTENERS.append(s.accept()[0])
+
+
+def focus(address):
+    for c in list(LISTENERS):
+        try: c.sendall(f'activewindowv2>>{address}\n'.encode())
+        except BrokenPipeError: LISTENERS.remove(c)  # of a Sotto that was killed
+
+
+def screen(): return subprocess.run(['grim', '-t', 'ppm', '-'], env=ENV, stdout=subprocess.PIPE, check=True).stdout
+def bar(): return screen() != EMPTY[0]
+EMPTY = []
+
+
+class Watch:
+    """Looks at the screen again and again: how often Sotto's bar was on it."""
+    def __enter__(self):
+        self.seen, self.over = [], False
+        self.t = threading.Thread(target=self.look); self.t.start(); return self
+
+    def look(self):
+        while not self.over: self.seen.append(bar())
+
+    def __exit__(self, *_): self.over = True; self.t.join()
 
 
 class Sotto:
@@ -116,6 +147,7 @@ class App:
         self.s = socket.socket(socket.AF_UNIX); self.s.connect(SOCK)
         self.say('join ' + json.dumps({'pid': os.getpid(), 'wants': list(wants)}))
         self.f = self.s.makefile()
+        time.sleep(0.1)  # a key is a connection of its own, and must not come before this one
 
     def say(self, line): self.s.sendall(line.encode() + b'\n')
 
@@ -249,12 +281,12 @@ def a_place_that_was_deleted_leaves_the_text_in_the_history(sotto):
 
 def each_key_presses_its_own_after_the_text(sotto):
     app = App()
-    for stop, press in (('toggle', ''), ('send', 'enter'), ('send-all', 'ctrl+enter')):
+    for stop, press in (('toggle', ''), ('send', 'enter'), ('send-done', 'enter+done')):
         id = record(sotto, app, 'a', 2, stop)
         assert app.next('writing')['press'] == press
         app.next('text'); app.say(f'taken {id}')
     assert not PRESSED; app.close()
-    for stop, mods in (('toggle', None), ('send', ''), ('send-all', 'CTRL')):
+    for stop, mods in (('toggle', None), ('send', ''), ('send-done', '')):
         PRESSED.clear(); speak('a'); sotto('toggle'); time.sleep(2); sotto(stop)
         until(lambda: sotto('status') == 'idle')
         returns = [p for p in PRESSED if "key='Return'" in p]
@@ -263,6 +295,38 @@ def each_key_presses_its_own_after_the_text(sotto):
     # A held key only pastes, whatever ends it.
     speak('a'); sotto('start'); time.sleep(2); PRESSED.clear(); sotto('stop')
     until(lambda: sotto('status') == 'idle'); assert len(PRESSED) == 1
+
+
+def the_bar_is_not_shown_while_the_program_shows_the_dictation(sotto):
+    app = App()
+    with Watch() as w:
+        id = record(sotto, app, 'a', 3); app.next('writing'); app.next('text'); app.say(f'taken {id}')
+    assert len(w.seen) > 10 and not any(w.seen), w.seen
+    app.close()
+
+
+def the_bar_is_there_whenever_the_program_does_not_show_it(sotto):
+    app = App(); speak('a'); sotto('toggle'); id = app.next('recording')['id']; app.say(f'placed {id}')
+    time.sleep(0.6); assert not bar()
+    # He is in another window meanwhile.
+    focus('0xother'); until(bar, 1); focus(f"0xabc{FRONT['pid']}"); until(lambda: not bar(), 1)
+    # Its place is scrolled away.
+    app.say(f'hidden {id}'); until(bar, 1); app.say(f'shown {id}'); until(lambda: not bar(), 1)
+    # The microphone gives nothing: the program can't know.
+    flag('dead', ''); until(bar, 4); flag('dead'); until(lambda: not bar(), 2)
+    # It is closed, comes back, and is closed for good, also while the text is made.
+    app.close(); until(bar, 1); app = App([id]); app.next('recording'); until(lambda: not bar(), 1)
+    flag('slow', '3'); app.close(); until(bar, 1); sotto('toggle'); time.sleep(0.5); assert bar()
+    app = App([id]); app.next('writing'); until(lambda: not bar(), 1); app.close(); until(bar, 1)
+    until(lambda: history(id).get('outcome') == 'not pasted')
+
+
+def the_bar_is_there_at_once_in_any_other_window(sotto):
+    FRONT['pid'] = procs[0].pid
+    app = App(); speak('a'); sotto('toggle'); until(bar, 0.5); time.sleep(2); assert bar(); sotto('cancel'); app.close()
+    # And soon where a program never answers.
+    until(lambda: not bar()); FRONT['pid'] = os.getppid(); app = App()
+    sotto('toggle'); app.next('recording'); until(bar, 1); app.close(); assert bar()
 
 
 def another_window_or_a_program_that_never_answers_is_pasted_into_as_before(sotto):
@@ -278,14 +342,14 @@ def another_window_or_a_program_that_never_answers_is_pasted_into_as_before(sott
 
 def main():
     env = setup(); bad = 0
-    sotto = Sotto(env)
+    sotto = Sotto(env); EMPTY.append(screen()); until(lambda: LISTENERS)
     tests = [f for n, f in globals().items() if callable(f) and getattr(f, '__code__', None) and f.__code__.co_varnames[:1] == ('sotto',) and n != 'record']
     for t in tests:
         if ONLY and t.__name__ not in ONLY: continue
-        flag('slow'); flag('broken'); PRESSED.clear(); FRONT['pid'] = os.getppid()
+        flag('slow'); flag('broken'); flag('dead'); PRESSED.clear(); FRONT['pid'] = os.getppid()
         try: t(sotto); print('ok   ', t.__name__, flush=True)
-        except Exception as e: bad += 1; print('WRONG', t.__name__, '-', type(e).__name__, e, flush=True)
-        sotto('cancel'); until(lambda: sotto('status') == 'idle', 40)
+        except Exception as e: bad += 1; print('WRONG', t.__name__, '-', type(e).__name__, e, 'at line', e.__traceback__.tb_next.tb_lineno, flush=True)
+        sotto('cancel'); until(lambda: sotto('status') == 'idle', 40); until(lambda: not bar())
     for p in reversed(procs): p.kill()
     if bad: print('logs in', T)
     else: shutil.rmtree(T)

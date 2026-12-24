@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 const HELP: &str = "\
 sotto toggle        start dictating, or stop and paste
 sotto send          start dictating, or stop, paste and press Enter
-sotto send-all      start dictating, or stop, paste and press Ctrl+Enter
+sotto send-done     the same, and a program that joined puts away what was answered
 sotto start, stop   for a key that is held while talking
 sotto cancel        stop and throw the recording away
 sotto history       pick an earlier dictation and paste it where you are
@@ -54,7 +54,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["daemon"] => daemon(),
-        ["toggle" | "send" | "send-all" | "start" | "stop" | "cancel" | "status"] => ask(&args[0]).map(|a| println!("{a}")),
+        ["toggle" | "send" | "send-done" | "start" | "stop" | "cancel" | "status"] => ask(&args[0]).map(|a| println!("{a}")),
         ["history"] => pick(),
         ["last"] => {
             if let Some(e) = history::list().first() {
@@ -150,7 +150,13 @@ enum Event {
     Waiting(u64),
     Delivered(u64, Result<hypr::Window, deliver::Missed>),
     Focus(String),
+    /// The program it was offered to has had its time to answer.
+    Offered,
 }
+
+/// How long the pill waits for the program a dictation is offered to, which answers in some ms.
+/// Longer than that without a sign would look as if the key had not worked.
+const OFFER: Duration = Duration::from_millis(300);
 
 const GO: u8 = 0;
 const STOP: u8 = 1;
@@ -170,6 +176,8 @@ struct Dictation {
     app: Option<u64>,
     /// That program has a place for it, so it is never pasted.
     placed: bool,
+    /// And the place is on the screen.
+    shown: bool,
 }
 
 struct Parcel {
@@ -289,8 +297,15 @@ impl Daemon {
             Event::Said(app, said) => self.said(app, said),
             Event::Left(app) => {
                 self.apps.leave(app);
+                let left: Vec<u64> = self.all.iter().filter(|(_, d)| d.app == Some(app)).map(|(id, _)| *id).collect();
                 self.all.values_mut().filter(|d| d.app == Some(app)).for_each(|d| d.app = None);
                 self.leave_in_history();
+                self.show_again();
+                // Nobody else says now that one is still being written.
+                let written = left.into_iter().filter(|id| self.recording != Some(*id) && self.all.get(id).is_some_and(|d| d.placed)).max();
+                if let Some(id) = written {
+                    self.show(id, Kind::Finishing);
+                }
             }
             Event::Hearing(id) => {
                 if self.recording == Some(id) {
@@ -306,26 +321,22 @@ impl Daemon {
             Event::Text(d) => self.text(d),
             Event::Waiting(id) => self.show(id, Kind::Waiting),
             Event::Delivered(id, r) => self.delivered(id, r),
+            Event::Offered => self.show_again(),
             Event::Focus(a) => {
                 self.focus = a;
-                if let Some((id, v)) = &self.view {
-                    let (id, kind) = (*id, v.kind.clone());
-                    if v.lifetime().is_none() {
-                        self.show(id, kind);
-                    }
-                }
+                self.show_again();
             }
         }
     }
 
     fn command(&mut self, what: &str) -> String {
         match what {
-            "toggle" | "send" | "send-all" => match self.recording {
+            "toggle" | "send" | "send-done" => match self.recording {
                 None => self.start(false),
                 Some(id) => {
                     self.stop(id, match what {
                         "send" => Press::Enter,
-                        "send-all" => Press::CtrlEnter,
+                        "send-done" => Press::EnterDone,
                         _ => Press::Nothing,
                     });
                     "finishing".into()
@@ -381,11 +392,18 @@ impl Daemon {
         self.focus = target.as_ref().map(|w| w.address.clone()).unwrap_or_default();
         let app = target.as_ref().and_then(|w| self.apps.in_window(w.pid));
         let control = Arc::new(AtomicU8::new(GO));
-        self.all.insert(id, Dictation { held, target, press: Press::Nothing, control: control.clone(), started: Instant::now(), stopped: None, seconds: 0.0, text: String::new(), app, placed: false });
+        self.all.insert(id, Dictation { held, target, press: Press::Nothing, control: control.clone(), started: Instant::now(), stopped: None, seconds: 0.0, text: String::new(), app, placed: false, shown: true });
         self.recording = Some(id);
         self.tell(id, &State::Recording);
         *self.screen.levels.lock().unwrap() = draw::Levels::default();
         self.show(id, Kind::Starting);
+        if app.is_some() {
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(OFFER);
+                tx.send(Event::Offered)
+            });
+        }
         let _ = self.jobs.send(Job::Wake);
         let meter = self.meter.clone();
         let (tx, jobs, vad, levels) = (self.tx.clone(), self.jobs.clone(), self.vad.clone(), self.screen.levels.clone());
@@ -441,9 +459,9 @@ impl Daemon {
     /// The recording is over. Where a program has a place for it, that place says so.
     fn finishing(&mut self, id: u64) {
         let Some(d) = self.all.get(&id) else { return };
-        let (press, placed) = (d.press, d.placed);
+        let (press, there) = (d.press, d.placed && d.app.is_some());
         self.tell(id, &State::Writing(press));
-        if placed { self.hide(id) } else { self.show(id, Kind::Finishing) }
+        if there { self.hide(id) } else { self.show(id, Kind::Finishing) }
     }
 
     // ---- Programs that join ----
@@ -460,7 +478,7 @@ impl Daemon {
         for id in join.wants {
             let state = match self.all.get_mut(&id) {
                 Some(d) => {
-                    (d.app, d.placed) = (Some(app), true);
+                    (d.app, d.placed, d.shown) = (Some(app), true, true);
                     match () {
                         _ if self.recording == Some(id) => State::Recording,
                         _ if !d.text.is_empty() => State::Text(d.text.clone()),
@@ -478,7 +496,11 @@ impl Daemon {
                 },
             };
             self.apps.tell(Some(app), id, &state);
+            if self.recording != Some(id) {
+                self.hide(id);
+            }
         }
+        self.show_again();
     }
 
     fn said(&mut self, app: u64, said: Said) {
@@ -504,8 +526,11 @@ impl Daemon {
                 self.tell(id, &State::Writing(Press::Nothing));
                 self.replay(id);
             }
+            Said::Shown(id) if its(&id) => self.all.get_mut(&id).unwrap().shown = true,
+            Said::Hidden(id) if its(&id) => self.all.get_mut(&id).unwrap().shown = false,
             _ => {}
         }
+        self.show_again();
     }
 
     /// Texts nobody is there to take: a program that joins again finds them in the history.
@@ -649,6 +674,22 @@ impl Daemon {
         }
     }
 
+    /// Whether the program it was started in shows it, so that the pill would say it twice. Not once
+    /// another window has the keyboard, and what is wrong with the microphone only the pill can say.
+    fn is_shown_by_app(&self, id: u64, kind: &Kind) -> bool {
+        let Some(d) = self.all.get(&id).filter(|d| d.app.is_some()) else { return false };
+        let shows = if d.placed { d.shown } else { d.started.elapsed() < OFFER };
+        let in_front = d.target.as_ref().is_some_and(|w| w.address == self.focus);
+        shows && in_front && matches!(kind, Kind::Starting | Kind::Listening)
+    }
+
+    /// The same as it stands, where it is or who shows it may have changed.
+    fn show_again(&mut self) {
+        if let Some((id, v)) = self.view.as_ref().filter(|(_, v)| v.lifetime().is_none()) {
+            self.show(*id, v.kind.clone());
+        }
+    }
+
     /// The pill belongs to the dictation being recorded; older ones only get it when it is free.
     fn show(&mut self, id: u64, kind: Kind) {
         if self.recording.is_some_and(|r| r != id) {
@@ -662,8 +703,9 @@ impl Daemon {
             _ => Instant::now(),
         };
         let view = View { kind, target, started, since };
+        let is_shown = self.is_shown_by_app(id, &view.kind);
         self.view = Some((id, view.clone()));
-        self.screen.send(wl::Cmd::Show(view));
+        self.screen.send(if is_shown { wl::Cmd::Hide } else { wl::Cmd::Show(view) });
     }
 
     fn hide(&mut self, id: u64) {
@@ -709,6 +751,6 @@ impl Dictation {
     fn kept(seconds: f32) -> Self {
         // A window that can't exist: the text is kept, not pasted out of the blue.
         let target = Some(hypr::Window { address: "0x0".into(), class: "recovered".into(), pid: 0, workspace: String::new(), monitor: 0, terminal: false, fullscreen: (0, 0) });
-        Dictation { held: false, target, press: Press::Nothing, control: Arc::default(), started: Instant::now(), stopped: None, seconds, text: String::new(), app: None, placed: true }
+        Dictation { held: false, target, press: Press::Nothing, control: Arc::default(), started: Instant::now(), stopped: None, seconds, text: String::new(), app: None, placed: true, shown: true }
     }
 }

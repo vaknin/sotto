@@ -61,11 +61,10 @@ pub fn deliver(screen: &Screen, target: Option<&Window>, text: &str, press: Pres
         Some(a) if a.address == window.address => paste(screen, &window),
         other => paste_by_relay(screen, &window) || paste_in_background(screen, &window, other.as_ref()),
     };
-    let mods = if press == Press::CtrlEnter { "CTRL" } else { "" };
     if taken && press != Press::Nothing {
         // The app has the text but may still be putting it in.
         std::thread::sleep(Duration::from_millis(120 + (text.len() as u64 / 20).min(400)));
-        hypr::press(&window.address, mods, "Return");
+        hypr::press(&window.address, "", "Return");
     }
     let screen = screen.clone();
     std::thread::sleep(Duration::from_millis(150));
