@@ -15,6 +15,7 @@ T = tempfile.mkdtemp(prefix='sotto-', dir='/tmp')
 RUN, HOME, DATA, SOCK = T + '/run', T + '/home', T + '/data', T + '/s.sock'
 FRONT = {'pid': 0}  # the process of the window in front
 PRESSED = []
+ENV = {}
 procs = []
 
 
@@ -65,6 +66,7 @@ while True:
         if found: break
         time.sleep(0.05)
     env.update(WAYLAND_DISPLAY=found[0], HOME=HOME, SOTTO_DATA=DATA, SOTTO_SOCKET=SOCK, SOTTO_MIC=f"python3 {T}/mic", SOTTO_VERBOSE='1', HYPRLAND_INSTANCE_SIGNATURE='x')
+    ENV.update(env)
     return env
 
 
@@ -75,7 +77,10 @@ def hyprland():
         q = c.recv(65536).decode()
         w = {'address': '0xabc%d' % FRONT['pid'], 'class': 'Test', 'pid': FRONT['pid'], 'workspace': {'name': '1'}, 'monitor': 0, 'tags': ['terminal'], 'fullscreen': 0, 'fullscreenClient': 0}
         a = {'j/activewindow': json.dumps(w), 'j/clients': json.dumps([w]), 'j/monitors': '[]', '/locked': 'false'}.get(q, 'ok' if q.startswith('/eval') else 'no')
-        if 'send_key_state' in q and "state='down'" in q: PRESSED.append(q)
+        if 'send_key_state' in q and "state='down'" in q:
+            PRESSED.append(q)
+            # The window in front takes the paste.
+            if "key='V'" in q: subprocess.Popen(['wl-paste', '-n'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         c.sendall(a.encode()); c.close()
 
 
@@ -136,6 +141,7 @@ def flag(name, words=None):
     else: open(f'{T}/{name}', 'w').write(words)
 def history(id):
     out = {}
+    if not os.path.exists(DATA + '/history.jsonl'): return out
     for l in open(DATA + '/history.jsonl'):
         e = json.loads(l)
         if e['id'] == id: out.update({k: v for k, v in e.items() if v or k == 'outcome'})
@@ -164,11 +170,11 @@ def record(sotto, app, which, seconds, stop='toggle'):
 def the_text_goes_to_its_place_and_is_not_pasted(sotto):
     app = App()
     id = record(sotto, app, 'a', 3, 'send')
-    assert app.next('writing') == {'id': id, 'state': 'writing', 'enter': True}
+    assert app.next('writing') == {'id': id, 'state': 'writing', 'press': 'enter'}
     text = app.next('text')['text']
     assert 'button' in text and not PRESSED, (text, PRESSED)
     app.say(f'taken {id}')
-    until(lambda: history(id)['outcome'] == 'sent' and sotto('status') == 'idle')
+    until(lambda: history(id).get('outcome') == 'sent' and sotto('status') == 'idle')
     assert not sound(id)
     app.close()
 
@@ -237,8 +243,26 @@ def a_cancelled_one_and_a_quiet_one_leave_no_text(sotto):
 
 def a_place_that_was_deleted_leaves_the_text_in_the_history(sotto):
     app = App(); id = record(sotto, app, 'a', 3); app.next('writing'); app.say(f'dropped {id}')
-    until(lambda: history(id).get('outcome') == 'not pasted') if os.path.exists(DATA + '/history.jsonl') else None
+    until(lambda: history(id).get('outcome') == 'not pasted')
     assert 'button' in history(id)['text'] and not PRESSED; app.close()
+
+
+def each_key_presses_its_own_after_the_text(sotto):
+    app = App()
+    for stop, press in (('toggle', ''), ('send', 'enter'), ('send-all', 'ctrl+enter')):
+        id = record(sotto, app, 'a', 2, stop)
+        assert app.next('writing')['press'] == press
+        app.next('text'); app.say(f'taken {id}')
+    assert not PRESSED; app.close()
+    for stop, mods in (('toggle', None), ('send', ''), ('send-all', 'CTRL')):
+        PRESSED.clear(); speak('a'); sotto('toggle'); time.sleep(2); sotto(stop)
+        until(lambda: sotto('status') == 'idle')
+        returns = [p for p in PRESSED if "key='Return'" in p]
+        assert "key='V'" in PRESSED[0] and len(returns) == (mods is not None), PRESSED
+        assert not returns or f"mods='{mods}'" in returns[0], returns
+    # A held key only pastes, whatever ends it.
+    speak('a'); sotto('start'); time.sleep(2); PRESSED.clear(); sotto('stop')
+    until(lambda: sotto('status') == 'idle'); assert len(PRESSED) == 1
 
 
 def another_window_or_a_program_that_never_answers_is_pasted_into_as_before(sotto):

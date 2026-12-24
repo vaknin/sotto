@@ -8,6 +8,7 @@ For whoever changes the code. Installing it is in [AGENT-INSTALL.md](../AGENT-IN
 |---|---|
 | Alt+Space | Start, or stop and paste |
 | Alt+Enter | Start, or stop, paste and press Enter |
+| Ctrl+Alt+Enter | Start, or stop, paste and press Ctrl+Enter |
 | Alt+Escape | Cancel |
 | Super+Alt+H | History: pick an earlier dictation and paste it where you are |
 | Right Alt or F9, held | Talk while held, paste on release |
@@ -57,7 +58,7 @@ Sotto sends one JSON line for each change, with the dictation's `id` and a `stat
 | `state` | Meaning |
 |---|---|
 | `recording` | A dictation began. Make a place for it and answer `placed ID`; without that answer the text is pasted as in any window |
-| `writing` | It was stopped. `enter` is true for the key that also sends |
+| `writing` | It was stopped. `press` is what the key would press after a paste: `enter`, `ctrl+enter` or empty. Do at once what that key does where the place is. It may be told again after a new `join` |
 | `text` | `text` is what was said. Answer `taken ID` once it is safe, or `dropped ID` if the place is gone |
 | `failed` | It could not be transcribed, `why` says why. The sound is kept: `again ID` tries once more |
 | `nothing` | There is no text and there won't be, `why` says why |

@@ -5,7 +5,7 @@
 //! JSON line for each change, the program answers in plain lines (docs/NOTES.md, "Programs that
 //! join").
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -20,12 +20,23 @@ pub struct Join {
     pub wants: Vec<u64>,
 }
 
+/// What is pressed after the text.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub enum Press {
+    #[serde(rename = "")]
+    Nothing,
+    #[serde(rename = "enter")]
+    Enter,
+    #[serde(rename = "ctrl+enter")]
+    CtrlEnter,
+}
+
 /// What a program is told of a dictation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Recording,
-    /// `enter`: it was stopped with the key that also sends.
-    Writing { enter: bool },
+    /// It was stopped. The program does what `Press` does in it, without waiting for the text.
+    Writing(Press),
     Text(String),
     /// The sound is kept, and `again` has it transcribed once more.
     Failed(String),
@@ -39,7 +50,7 @@ impl State {
     fn line(&self, id: u64) -> Value {
         match self {
             State::Recording => json!({ "id": id, "state": "recording" }),
-            State::Writing { enter } => json!({ "id": id, "state": "writing", "enter": enter }),
+            State::Writing(press) => json!({ "id": id, "state": "writing", "press": press }),
             State::Text(text) => json!({ "id": id, "state": "text", "text": text }),
             State::Failed(why) => json!({ "id": id, "state": "failed", "why": why }),
             State::Nothing(why) => json!({ "id": id, "state": "nothing", "why": why }),

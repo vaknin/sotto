@@ -5,6 +5,7 @@
 //! is focused for a moment behind a still picture of the screen. Either way, the paste counts as
 //! done only once the app has actually asked for the text.
 
+use crate::app::Press;
 use crate::hypr::{self, Window};
 use crate::relay;
 use crate::wl::{Cmd, Screen};
@@ -33,7 +34,7 @@ fn paste(screen: &Screen, w: &Window) -> bool {
     hypr::press(&w.address, mods, key) && screen.asked.wait_after(moment, LONGEST_ASK)
 }
 
-pub fn deliver(screen: &Screen, target: Option<&Window>, text: &str, enter: bool, waiting: impl FnMut()) -> Result<Window, Missed> {
+pub fn deliver(screen: &Screen, target: Option<&Window>, text: &str, press: Press, waiting: impl FnMut()) -> Result<Window, Missed> {
     if hypr::locked() {
         return Err(Missed::Locked);
     }
@@ -60,10 +61,11 @@ pub fn deliver(screen: &Screen, target: Option<&Window>, text: &str, enter: bool
         Some(a) if a.address == window.address => paste(screen, &window),
         other => paste_by_relay(screen, &window) || paste_in_background(screen, &window, other.as_ref()),
     };
-    if taken && enter {
+    let mods = if press == Press::CtrlEnter { "CTRL" } else { "" };
+    if taken && press != Press::Nothing {
         // The app has the text but may still be putting it in.
         std::thread::sleep(Duration::from_millis(120 + (text.len() as u64 / 20).min(400)));
-        hypr::press(&window.address, "", "Return");
+        hypr::press(&window.address, mods, "Return");
     }
     let screen = screen.clone();
     std::thread::sleep(Duration::from_millis(150));

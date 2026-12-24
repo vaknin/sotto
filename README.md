@@ -29,7 +29,7 @@ Prefer doing it yourself? The same steps are in [AGENT-INSTALL.md](AGENT-INSTALL
 ## How it works
 
 Press **Alt+Space** and talk.<br>
-Press **Alt+Space** again to paste, or **Alt+Enter** to paste and send.<br>
+Press **Alt+Space** again to paste, **Alt+Enter** to paste and press Enter, or **Ctrl+Alt+Enter** to paste and press Ctrl+Enter.<br>
 Lost something? **Super+Alt+H** shows your earlier dictations.
 
 <sub>Not affiliated with Superwhisper</sub>

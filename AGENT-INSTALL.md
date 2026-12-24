@@ -115,8 +115,8 @@ is pasted, look at the log and at `sotto last`, which prints the latest text.
 ## 7. Tell the user how to use it
 
 1. Press **Alt+Space** and talk.
-2. Press **Alt+Space** again to paste, or **Alt+Enter** to paste and press Enter. It is fine to be in
-   another window or workspace by then. **Alt+Escape** cancels.
+2. Press **Alt+Space** again to paste, **Alt+Enter** to paste and press Enter, or **Ctrl+Alt+Enter** to
+   paste and press Ctrl+Enter. It is fine to be in another window or workspace by then. **Alt+Escape** cancels.
 3. **Super+Alt+H** lists earlier dictations; picking one pastes it.
 
 Holding **F9** or **Right Alt** also works: talk while it is held.

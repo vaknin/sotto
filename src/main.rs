@@ -11,7 +11,7 @@ mod text;
 mod theme;
 mod wl;
 
-use app::{Apps, Said, State};
+use app::{Apps, Press, Said, State};
 use draw::{Kind, View};
 use engine::{Done, Job};
 use std::collections::HashMap;
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 const HELP: &str = "\
 sotto toggle        start dictating, or stop and paste
 sotto send          start dictating, or stop, paste and press Enter
+sotto send-all      start dictating, or stop, paste and press Ctrl+Enter
 sotto start, stop   for a key that is held while talking
 sotto cancel        stop and throw the recording away
 sotto history       pick an earlier dictation and paste it where you are
@@ -53,7 +54,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["daemon"] => daemon(),
-        ["toggle" | "send" | "start" | "stop" | "cancel" | "status"] => ask(&args[0]).map(|a| println!("{a}")),
+        ["toggle" | "send" | "send-all" | "start" | "stop" | "cancel" | "status"] => ask(&args[0]).map(|a| println!("{a}")),
         ["history"] => pick(),
         ["last"] => {
             if let Some(e) = history::list().first() {
@@ -159,7 +160,7 @@ struct Dictation {
     /// Started by a key that is held down, so letting go of it ends the recording.
     held: bool,
     target: Option<hypr::Window>,
-    enter: bool,
+    press: Press,
     control: Arc<AtomicU8>,
     started: Instant,
     stopped: Option<Instant>,
@@ -175,7 +176,7 @@ struct Parcel {
     id: u64,
     target: Option<hypr::Window>,
     text: String,
-    enter: bool,
+    press: Press,
 }
 
 struct Daemon {
@@ -250,7 +251,7 @@ fn daemon() -> Result<(), String> {
     let (t, s) = (tx.clone(), screen.clone());
     std::thread::spawn(move || {
         for p in post {
-            let r = deliver::deliver(&s, p.target.as_ref(), &p.text, p.enter, || drop(t.send(Event::Waiting(p.id))));
+            let r = deliver::deliver(&s, p.target.as_ref(), &p.text, p.press, || drop(t.send(Event::Waiting(p.id))));
             let _ = t.send(Event::Delivered(p.id, r));
         }
     });
@@ -319,10 +320,14 @@ impl Daemon {
 
     fn command(&mut self, what: &str) -> String {
         match what {
-            "toggle" | "send" => match self.recording {
+            "toggle" | "send" | "send-all" => match self.recording {
                 None => self.start(false),
                 Some(id) => {
-                    self.stop(id, what == "send");
+                    self.stop(id, match what {
+                        "send" => Press::Enter,
+                        "send-all" => Press::CtrlEnter,
+                        _ => Press::Nothing,
+                    });
                     "finishing".into()
                 }
             },
@@ -332,7 +337,7 @@ impl Daemon {
             },
             "stop" => match self.recording.filter(|id| self.all.get(id).is_some_and(|d| d.held)) {
                 Some(id) => {
-                    self.stop(id, false);
+                    self.stop(id, Press::Nothing);
                     "finishing".into()
                 }
                 None => "not recording".into(),
@@ -361,7 +366,7 @@ impl Daemon {
                     let (parcels, text) = (self.parcels.clone(), e.text);
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(250));
-                        let _ = parcels.send(Parcel { id: 0, target: None, text, enter: false });
+                        let _ = parcels.send(Parcel { id: 0, target: None, text, press: Press::Nothing });
                     });
                     "pasting".into()
                 }
@@ -376,7 +381,7 @@ impl Daemon {
         self.focus = target.as_ref().map(|w| w.address.clone()).unwrap_or_default();
         let app = target.as_ref().and_then(|w| self.apps.in_window(w.pid));
         let control = Arc::new(AtomicU8::new(GO));
-        self.all.insert(id, Dictation { held, target, enter: false, control: control.clone(), started: Instant::now(), stopped: None, seconds: 0.0, text: String::new(), app, placed: false });
+        self.all.insert(id, Dictation { held, target, press: Press::Nothing, control: control.clone(), started: Instant::now(), stopped: None, seconds: 0.0, text: String::new(), app, placed: false });
         self.recording = Some(id);
         self.tell(id, &State::Recording);
         *self.screen.levels.lock().unwrap() = draw::Levels::default();
@@ -423,10 +428,10 @@ impl Daemon {
         "recording".into()
     }
 
-    fn stop(&mut self, id: u64, enter: bool) {
+    fn stop(&mut self, id: u64, press: Press) {
         self.recording = None;
         if let Some(d) = self.all.get_mut(&id) {
-            d.enter = enter;
+            d.press = press;
             d.stopped = Some(Instant::now());
             d.control.store(STOP, SeqCst);
         }
@@ -436,8 +441,8 @@ impl Daemon {
     /// The recording is over. Where a program has a place for it, that place says so.
     fn finishing(&mut self, id: u64) {
         let Some(d) = self.all.get(&id) else { return };
-        let (enter, placed) = (d.enter, d.placed);
-        self.tell(id, &State::Writing { enter });
+        let (press, placed) = (d.press, d.placed);
+        self.tell(id, &State::Writing(press));
         if placed { self.hide(id) } else { self.show(id, Kind::Finishing) }
     }
 
@@ -459,7 +464,7 @@ impl Daemon {
                     match () {
                         _ if self.recording == Some(id) => State::Recording,
                         _ if !d.text.is_empty() => State::Text(d.text.clone()),
-                        _ => State::Writing { enter: d.enter },
+                        _ => State::Writing(d.press),
                     }
                 }
                 None if backup(id).exists() => State::Failed("it could not be transcribed".into()),
@@ -482,7 +487,7 @@ impl Daemon {
             Said::Placed(id) if its(&id) => self.all.get_mut(&id).unwrap().placed = true,
             Said::Taken(id) if its(&id) => {
                 let d = self.all.remove(&id).unwrap();
-                history::outcome(id, if d.enter { "sent" } else { "pasted" });
+                history::outcome(id, if d.press != Press::Nothing { "sent" } else { "pasted" });
             }
             // One still being spoken or written goes to the history when it is ready.
             Said::Dropped(id) if its(&id) => {
@@ -493,10 +498,10 @@ impl Daemon {
                     history::outcome(id, "not pasted");
                 }
             }
-            Said::Stop(id) if its(&id) && self.recording == Some(id) => self.stop(id, false),
+            Said::Stop(id) if its(&id) && self.recording == Some(id) => self.stop(id, Press::Nothing),
             Said::Again(id) if !self.all.contains_key(&id) && backup(id).exists() => {
                 self.all.insert(id, Dictation { app: Some(app), ..Dictation::kept(0.0) });
-                self.tell(id, &State::Writing { enter: false });
+                self.tell(id, &State::Writing(Press::Nothing));
                 self.replay(id);
             }
             _ => {}
@@ -617,13 +622,13 @@ impl Daemon {
         }
         // A program that never answered gets it as any window does, and must not keep a place.
         self.apps.tell(d.app.take(), id, &State::Gone);
-        let parcel = Parcel { id, target: d.target.clone(), text: done.text, enter: d.enter };
+        let parcel = Parcel { id, target: d.target.clone(), text: done.text, press: d.press };
         let _ = self.parcels.send(parcel);
     }
 
     fn delivered(&mut self, id: u64, r: Result<hypr::Window, deliver::Missed>) {
         let d = self.all.remove(&id);
-        let enter = d.as_ref().is_some_and(|d| d.enter);
+        let enter = d.as_ref().is_some_and(|d| d.press != Press::Nothing);
         let away = |w: &hypr::Window| w.address != self.focus;
         let (outcome, kind) = match &r {
             Ok(w) => {
@@ -704,6 +709,6 @@ impl Dictation {
     fn kept(seconds: f32) -> Self {
         // A window that can't exist: the text is kept, not pasted out of the blue.
         let target = Some(hypr::Window { address: "0x0".into(), class: "recovered".into(), pid: 0, workspace: String::new(), monitor: 0, terminal: false, fullscreen: (0, 0) });
-        Dictation { held: false, target, enter: false, control: Arc::default(), started: Instant::now(), stopped: None, seconds, text: String::new(), app: None, placed: true }
+        Dictation { held: false, target, press: Press::Nothing, control: Arc::default(), started: Instant::now(), stopped: None, seconds, text: String::new(), app: None, placed: true }
     }
 }
