@@ -45,6 +45,8 @@ pub enum State {
     Nothing(String),
     /// Cancelled, or gone elsewhere: it needs no place.
     Gone,
+    /// A key while nothing is recorded: it is for what was typed there. Of no dictation, so its id is 0.
+    Pressed(Press),
 }
 
 impl State {
@@ -56,6 +58,7 @@ impl State {
             State::Failed(why) => json!({ "id": id, "state": "failed", "why": why }),
             State::Nothing(why) => json!({ "id": id, "state": "nothing", "why": why }),
             State::Gone => json!({ "id": id, "state": "gone" }),
+            State::Pressed(press) => json!({ "id": id, "state": "pressed", "press": press }),
         }
     }
 }

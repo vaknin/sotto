@@ -297,6 +297,21 @@ def each_key_presses_its_own_after_the_text(sotto):
     until(lambda: sotto('status') == 'idle'); assert len(PRESSED) == 1
 
 
+def the_third_key_with_nothing_spoken_is_the_programs(sotto):
+    app = App()
+    sotto('send-done'); assert app.next('pressed', 2) == {'id': 0, 'state': 'pressed', 'press': 'enter+done'}
+    assert sotto('status') == 'idle' and not bar()
+    # The others start one there, and it is the program's too while one is still being written.
+    flag('slow', '3'); id = record(sotto, app, 'a', 2, 'send'); app.next('writing')
+    sotto('send-done'); app.next('pressed', 2); assert sotto('status') == 'finishing'
+    app.next('text'); app.say(f'taken {id}'); until(lambda: sotto('status') == 'idle'); flag('slow')
+    # In any other window it starts one, and where the program is gone.
+    FRONT['pid'] = procs[0].pid; speak('a'); sotto('send-done'); assert sotto('status') == 'recording'; sotto('cancel')
+    until(lambda: sotto('status') == 'idle'); app.quiet(0.5); app.close()
+    FRONT['pid'] = os.getppid(); time.sleep(0.2); sotto('send-done'); assert sotto('status') == 'recording'
+    assert not PRESSED
+
+
 def the_bar_is_not_shown_while_the_program_shows_the_dictation(sotto):
     app = App()
     with Watch() as w:

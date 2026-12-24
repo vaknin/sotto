@@ -63,6 +63,7 @@ Sotto sends one JSON line for each change, with the dictation's `id` and a `stat
 | `failed` | It could not be transcribed, `why` says why. The sound is kept: `again ID` tries once more |
 | `nothing` | There is no text and there won't be, `why` says why |
 | `gone` | It was cancelled, or pasted after all: remove the place |
+| `pressed` | Of no dictation, `id` is 0: Ctrl+Alt+Enter while nothing is recorded. Do what `press` says with what was typed. It starts no dictation in such a program |
 
 `stop ID` ends the recording.
 

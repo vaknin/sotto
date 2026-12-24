@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 const HELP: &str = "\
 sotto toggle        start dictating, or stop and paste
 sotto send          start dictating, or stop, paste and press Enter
-sotto send-done     the same, and a program that joined puts away what was answered
+sotto send-done     the same, and a program that joined puts away what was answered; there it starts none
 sotto start, stop   for a key that is held while talking
 sotto cancel        stop and throw the recording away
 sotto history       pick an earlier dictation and paste it where you are
@@ -331,6 +331,7 @@ impl Daemon {
 
     fn command(&mut self, what: &str) -> String {
         match what {
+            "send-done" if self.recording.is_none() && self.pressed(Press::EnterDone) => "pressed".into(),
             "toggle" | "send" | "send-done" => match self.recording {
                 None => self.start(false),
                 Some(id) => {
@@ -469,6 +470,12 @@ impl Daemon {
     fn tell(&mut self, id: u64, state: &State) -> bool {
         let app = self.all.get(&id).and_then(|d| d.app);
         self.apps.tell(app, id, state)
+    }
+
+    /// Gives a key to the program in the window in front. False: there is none.
+    fn pressed(&mut self, press: Press) -> bool {
+        let app = hypr::active().and_then(|w| self.apps.in_window(w.pid));
+        self.apps.tell(app, 0, &State::Pressed(press))
     }
 
     /// Says how each dictation stands that the program still waits for.
