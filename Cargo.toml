@@ -1,0 +1,23 @@
+[package]
+name = "sotto"
+version = "0.1.0"
+edition = "2024"
+description = "Local voice dictation that transcribes and cleans up while you are still talking"
+
+[dependencies]
+ab_glyph = "0.2"
+memmap2 = "0.9"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
+regex-lite = "0.1"
+rustix = { version = "1", features = ["event", "fs", "pipe", "process", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-skia = "0.12"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

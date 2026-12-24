@@ -1,0 +1,73 @@
+# Notes on Sotto
+
+For whoever changes the code. Installing it is in [AGENT-INSTALL.md](../AGENT-INSTALL.md).
+
+## Using it
+
+| Keys | What it does |
+|---|---|
+| Alt+Space | Start, or stop and paste |
+| Alt+Enter | Start, or stop, paste and press Enter |
+| Alt+Escape | Cancel |
+| Super+Alt+H | History: pick an earlier dictation and paste it where you are |
+| Right Alt or F9, held | Talk while held, paste on release |
+
+The text goes to the window where the dictation was started, even from another workspace. Dictations are kept out of the clipboard history. If a paste fails, the text is in Sotto's own history.
+
+`sotto` without arguments lists the commands.
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `~/.local/bin/sotto` | The installed program |
+| `~/.config/systemd/user/sotto.service` | The service (copy of `sotto.service`) |
+| `~/.local/share/sotto/history.jsonl` | History, text only |
+| `~/.local/share/sotto/recording-*.s16` | A recording in progress, or one that could not be transcribed |
+| `~/.local/share/sotto/engine` | Speech and cleanup programs and models |
+| `~/.local/share/sotto/relay` | The built Hyprland plugin |
+| `~/.config/hypr/bindings.lua` | Shortcuts, except Alt+Space and push-to-talk (copy of `contrib/bindings.lua`) |
+| `~/.config/omarchy/defaults/dictation`, `~/.local/bin/omarchy-dictation-sotto` | Point Omarchy's own dictation keys at Sotto (the script is a copy of `contrib/omarchy-dictation-sotto`) |
+
+The engine comes from Superwhisper 1.4.1 and is not part of this repository: its programs are proprietary, so don't add them. Once the files are in place, Superwhisper itself doesn't need to be installed.
+
+## How it works
+
+- `audio.rs`: microphone (`pw-record`), removal of the microphone's constant offset, voice detection, and cutting into windows of 12–33 s at pauses. Windows overlap by a few seconds.
+- `text.rs`: joins the overlapping transcripts and decides what is settled enough to clean. The last sentences are held back so "Tuesday, actually Wednesday" is not split.
+- `engine.rs`: runs the two workers. Models are unloaded after 20 minutes without a dictation.
+- `deliver.rs`: puts the text in the right window and checks that the app really took it.
+- `relay.rs`, `relay/relay.cpp`: a Hyprland plugin that lends the keyboard to an unfocused window for the length of a paste.
+- `wl.rs`, `draw.rs`: the pill, the clipboard, and the still picture used by the fallback.
+- `hypr.rs`, `history.rs`, `theme.rs`, `main.rs`: Hyprland requests, history, Omarchy colours, the service and the commands.
+
+### The relay
+
+It must match the running Hyprland exactly, so Sotto builds it at start whenever the Hyprland version or `relay.cpp` has changed. That needs `g++` and the Hyprland headers. When it can't be used, Sotto switches to the window and back behind a still picture of the screen.
+
+If Hyprland ends while the relay is working, that build is blocked by `~/.local/share/sotto/relay/bad`. Delete the file to try it again.
+
+## Changing it
+
+```sh
+cargo test --release
+cargo build --release
+systemctl --user stop sotto
+install -Dm755 target/release/sotto ~/.local/bin/sotto
+systemctl --user start sotto
+journalctl --user -u sotto -f
+```
+
+The log shows room and voice loudness for each recording, how each background paste was delivered, and the pill's frame rate.
+
+Testing without a microphone or the real desktop:
+
+- `sotto file X.wav` transcribes a 16 kHz mono WAV (it expects a plain 44-byte header).
+- `SOTTO_MIC` replaces the microphone with a command that writes raw 16 kHz mono s16 audio. `SOTTO_DATA` and `SOTTO_SOCKET` keep a test copy apart from the real one. `SOTTO_VERBOSE=1` logs every step.
+- For window tests, run a second Hyprland inside a headless sway. Hyprland 0.57.2 crashes when started headless on its own. Inside sway it asks for `xdg_wm_base` 6 where sway offers 5, so it needs a small preload that asks for 5.
+
+## Known limits
+
+- Text goes to whatever tab or field is active in the original window when it arrives.
+- The cleanup model can garble spoken file paths, and only corrects within the last few sentences.
+- XWayland windows always use the fallback.

@@ -1,0 +1,6 @@
+#!/bin/bash
+# Lets Omarchy's dictation keys (Alt + Space, and Right Alt or F9 held down) drive Sotto.
+case "${1:-}" in
+  start | stop | toggle) exec "$HOME/.local/bin/sotto" "$1" ;;
+  *) echo "Usage: omarchy dictation <start|stop|toggle>" >&2; exit 1 ;;
+esac
