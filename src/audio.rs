@@ -74,6 +74,8 @@ pub struct Windows {
     speech: Vec<bool>,
     start: usize,
     quiet: usize,
+    /// Something was said that is in no window yet.
+    has_new: bool,
     pauses: Vec<usize>,
 }
 
@@ -87,8 +89,14 @@ impl Windows {
                 self.pauses.push(now - 1 - self.quiet / 2);
             }
             self.quiet = 0;
+            self.has_new = true;
         } else {
             self.quiet += 1;
+        }
+        if !self.has_new {
+            // However long the silence is, what comes after it begins a window of its own.
+            self.start = self.start.max(now.saturating_sub(blocks(OVERLAP_MAX)));
+            return None;
         }
         let length = seconds(now - self.start);
         let need = if length < SOFT_MAX { 0.6 } else { 0.3 };
@@ -103,6 +111,7 @@ impl Windows {
 
     fn cut(&mut self, at: usize) -> Vec<i16> {
         let w = self.audio(self.start, at);
+        self.has_new = false;
         let (lo, hi) = (at.saturating_sub(blocks(OVERLAP_MAX)), at.saturating_sub(blocks(OVERLAP_MIN)));
         let spot = self.pauses.iter().rev().find(|p| (lo..=hi).contains(*p) && **p > self.start);
         self.start = spot.copied().unwrap_or(hi.max(self.start + 1));
@@ -341,6 +350,17 @@ mod tests {
             }
         }
         assert!(quiet < 0.1 && loud > 0.6, "{quiet} {loud}");
+    }
+
+    /// They think for a minute, before a word or in the middle.
+    #[test]
+    fn a_long_silence_is_no_window_and_ends_no_recording() {
+        for pattern in [&[(60.0, false), (5.0, true)][..], &[(5.0, true), (60.0, false), (5.0, true), (60.0, false)][..]] {
+            let (mut w, cuts) = run(pattern);
+            assert!(cuts <= pattern.len() / 2, "{cuts}");
+            let left = seconds(w.finish().len() / BLOCK);
+            assert!((5.0..6.0).contains(&left) || (10.0..12.0).contains(&left), "{left}");
+        }
     }
 
     #[test]
