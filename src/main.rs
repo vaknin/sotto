@@ -1,3 +1,4 @@
+mod app;
 mod audio;
 mod deliver;
 mod difflib;
@@ -10,13 +11,14 @@ mod text;
 mod theme;
 mod wl;
 
+use app::{Apps, Said, State};
 use draw::{Kind, View};
 use engine::{Done, Job};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -135,6 +137,10 @@ fn file(path: &str) -> Result<(), String> {
 
 enum Event {
     Ask(String, UnixStream),
+    /// A program that takes dictations itself, by the number it gets here.
+    Joined(u64, app::Join, UnixStream),
+    Said(u64, Said),
+    Left(u64),
     /// The first sound arrived.
     Hearing(u64),
     Deaf(u64, bool),
@@ -159,6 +165,10 @@ struct Dictation {
     stopped: Option<Instant>,
     seconds: f32,
     text: String,
+    /// The program it was started in, while that is there.
+    app: Option<u64>,
+    /// That program has a place for it, so it is never pasted.
+    placed: bool,
 }
 
 struct Parcel {
@@ -180,6 +190,7 @@ struct Daemon {
     recording: Option<u64>,
     view: Option<(u64, View)>,
     focus: String,
+    apps: Apps,
 }
 
 fn now_ms() -> u64 {
@@ -203,13 +214,28 @@ fn daemon() -> Result<(), String> {
 
     let t = tx.clone();
     std::thread::spawn(move || {
+        let joined = Arc::new(AtomicU64::new(0));
         for s in listener.incoming().flatten() {
-            let t = t.clone();
+            let (t, joined) = (t.clone(), joined.clone());
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut line = String::new();
-                if BufReader::new(&s).read_line(&mut line).is_ok() {
-                    let _ = t.send(Event::Ask(line.trim().to_string(), s));
+                let mut lines = BufReader::new(&s);
+                if lines.read_line(&mut line).is_err() {
+                    return;
+                }
+                let join = line.strip_prefix("join ").and_then(|j| serde_json::from_str::<app::Join>(j).ok());
+                match (join, s.try_clone()) {
+                    (Some(join), Ok(out)) => {
+                        let id = joined.fetch_add(1, SeqCst);
+                        let _ = s.set_read_timeout(None);
+                        let _ = t.send(Event::Joined(id, join, out));
+                        for said in lines.lines().map_while(Result::ok).filter_map(|l| app::said(&l)) {
+                            let _ = t.send(Event::Said(id, said));
+                        }
+                        let _ = t.send(Event::Left(id));
+                    }
+                    _ => drop(t.send(Event::Ask(line.trim().to_string(), s))),
                 }
             });
         }
@@ -242,7 +268,7 @@ fn daemon() -> Result<(), String> {
         Err(e) => eprintln!("relay: {e}; switching windows instead"),
     });
 
-    let mut d = Daemon { tx, jobs, parcels, screen, cancelled, vad, meter: Arc::default(), all: HashMap::new(), recording: None, view: None, focus: String::new() };
+    let mut d = Daemon { tx, jobs, parcels, screen, cancelled, vad, meter: Arc::default(), all: HashMap::new(), recording: None, view: None, focus: String::new(), apps: Apps::default() };
     d.recover();
     println!("ready");
     for e in rx {
@@ -257,6 +283,13 @@ impl Daemon {
             Event::Ask(what, mut s) => {
                 let answer = self.command(&what);
                 let _ = writeln!(s, "{answer}");
+            }
+            Event::Joined(app, join, out) => self.joined(app, join, out),
+            Event::Said(app, said) => self.said(app, said),
+            Event::Left(app) => {
+                self.apps.leave(app);
+                self.all.values_mut().filter(|d| d.app == Some(app)).for_each(|d| d.app = None);
+                self.leave_in_history();
             }
             Event::Hearing(id) => {
                 if self.recording == Some(id) {
@@ -310,6 +343,7 @@ impl Daemon {
                     if let Some(d) = self.all.get(&id) {
                         d.control.store(CANCEL, SeqCst);
                     }
+                    self.tell(id, &State::Gone);
                     self.hide(id);
                     "cancelled".into()
                 }
@@ -340,9 +374,11 @@ impl Daemon {
         let id = now_ms();
         let target = hypr::active();
         self.focus = target.as_ref().map(|w| w.address.clone()).unwrap_or_default();
+        let app = target.as_ref().and_then(|w| self.apps.in_window(w.pid));
         let control = Arc::new(AtomicU8::new(GO));
-        self.all.insert(id, Dictation { held, target, enter: false, control: control.clone(), started: Instant::now(), stopped: None, seconds: 0.0, text: String::new() });
+        self.all.insert(id, Dictation { held, target, enter: false, control: control.clone(), started: Instant::now(), stopped: None, seconds: 0.0, text: String::new(), app, placed: false });
         self.recording = Some(id);
+        self.tell(id, &State::Recording);
         *self.screen.levels.lock().unwrap() = draw::Levels::default();
         self.show(id, Kind::Starting);
         let _ = self.jobs.send(Job::Wake);
@@ -394,7 +430,106 @@ impl Daemon {
             d.stopped = Some(Instant::now());
             d.control.store(STOP, SeqCst);
         }
-        self.show(id, Kind::Finishing);
+        self.finishing(id);
+    }
+
+    /// The recording is over. Where a program has a place for it, that place says so.
+    fn finishing(&mut self, id: u64) {
+        let Some(d) = self.all.get(&id) else { return };
+        let (enter, placed) = (d.enter, d.placed);
+        self.tell(id, &State::Writing { enter });
+        if placed { self.hide(id) } else { self.show(id, Kind::Finishing) }
+    }
+
+    // ---- Programs that join ----
+
+    fn tell(&mut self, id: u64, state: &State) -> bool {
+        let app = self.all.get(&id).and_then(|d| d.app);
+        self.apps.tell(app, id, state)
+    }
+
+    /// Says how each dictation stands that the program still waits for.
+    fn joined(&mut self, app: u64, join: app::Join, out: UnixStream) {
+        self.apps.join(app, join.pid, out);
+        let history = if join.wants.is_empty() { Vec::new() } else { history::list() };
+        for id in join.wants {
+            let state = match self.all.get_mut(&id) {
+                Some(d) => {
+                    (d.app, d.placed) = (Some(app), true);
+                    match () {
+                        _ if self.recording == Some(id) => State::Recording,
+                        _ if !d.text.is_empty() => State::Text(d.text.clone()),
+                        _ => State::Writing { enter: d.enter },
+                    }
+                }
+                None if backup(id).exists() => State::Failed("it could not be transcribed".into()),
+                None => match history.iter().find(|e| e.id == id && !e.text.is_empty()) {
+                    Some(e) => {
+                        // Until it is taken.
+                        self.all.insert(id, Dictation { text: e.text.clone(), app: Some(app), ..Dictation::kept(e.seconds) });
+                        State::Text(e.text.clone())
+                    }
+                    None => State::Nothing("Sotto no longer has it".into()),
+                },
+            };
+            self.apps.tell(Some(app), id, &state);
+        }
+    }
+
+    fn said(&mut self, app: u64, said: Said) {
+        let its = |id: &u64| self.all.get(id).is_some_and(|d| d.app == Some(app));
+        match said {
+            Said::Placed(id) if its(&id) => self.all.get_mut(&id).unwrap().placed = true,
+            Said::Taken(id) if its(&id) => {
+                let d = self.all.remove(&id).unwrap();
+                history::outcome(id, if d.enter { "sent" } else { "pasted" });
+            }
+            // One still being spoken or written goes to the history when it is ready.
+            Said::Dropped(id) if its(&id) => {
+                if self.all[&id].text.is_empty() {
+                    self.all.get_mut(&id).unwrap().app = None;
+                } else {
+                    self.all.remove(&id);
+                    history::outcome(id, "not pasted");
+                }
+            }
+            Said::Stop(id) if its(&id) && self.recording == Some(id) => self.stop(id, false),
+            Said::Again(id) if !self.all.contains_key(&id) && backup(id).exists() => {
+                self.all.insert(id, Dictation { app: Some(app), ..Dictation::kept(0.0) });
+                self.tell(id, &State::Writing { enter: false });
+                self.replay(id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Texts nobody is there to take: a program that joins again finds them in the history.
+    fn leave_in_history(&mut self) {
+        let left: Vec<u64> = self.all.iter().filter(|(_, d)| d.placed && d.app.is_none() && !d.text.is_empty()).map(|(id, _)| *id).collect();
+        for id in left {
+            self.all.remove(&id);
+            history::outcome(id, "not pasted");
+        }
+    }
+
+    /// The end of a dictation that a program has a place for.
+    fn text_to_app(&mut self, id: u64, state: &State) {
+        let there = self.tell(id, state);
+        if !matches!(state, State::Text(_)) {
+            self.all.remove(&id);
+        }
+        if there {
+            return;
+        }
+        if let Some(d) = self.all.get_mut(&id) {
+            d.app = None;
+        }
+        self.leave_in_history();
+        match state {
+            State::Text(_) => self.show(id, Kind::Problem("Its place is gone – it's in the history".into())),
+            State::Failed(_) => self.show(id, Kind::Problem("Transcribing failed – the recording is kept".into())),
+            _ => {}
+        }
     }
 
     fn recorded(&mut self, id: u64, seconds: f32, speech: bool, error: Option<String>) {
@@ -409,14 +544,19 @@ impl Daemon {
         if let Some(e) = error {
             eprintln!("{e}");
             // What was said until then is still finished and delivered.
-            if self.recording == Some(id) {
+            let cut = self.recording == Some(id);
+            if cut {
                 d.stopped = Some(Instant::now());
                 self.recording = None;
             }
             if !speech {
+                let words = "The microphone didn't start";
+                self.tell(id, &State::Nothing(words.into()));
                 self.all.remove(&id);
                 let _ = std::fs::remove_file(backup(id));
-                self.show(id, Kind::Problem("The microphone didn't start".into()));
+                self.show(id, Kind::Problem(words.into()));
+            } else if cut && self.all[&id].placed {
+                self.finishing(id);
             }
         }
     }
@@ -426,10 +566,29 @@ impl Daemon {
         let Some(d) = self.all.get_mut(&id) else { return };
         let wait = d.stopped.map_or(0.0, |s| s.elapsed().as_secs_f32());
         let app = d.target.as_ref().map(|w| w.name()).unwrap_or_default();
-        d.text = done.text.clone();
         let failed = done.error.is_some();
         let tapped = d.seconds < 1.0;
+        let placed = d.placed;
+        // Half a text is not given to a program: it may send it on by itself.
+        if !failed || !placed {
+            d.text = done.text.clone();
+        }
         if done.text.is_empty() {
+            if placed {
+                let state = match &done.error {
+                    Some(e) => {
+                        eprintln!("{e}; the recording is kept in {}", backup(id).display());
+                        State::Failed("it could not be transcribed".into())
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(backup(id));
+                        if tapped { State::Gone } else { State::Nothing("nothing was heard".into()) }
+                    }
+                };
+                self.text_to_app(id, &state);
+                return;
+            }
+            self.tell(id, &State::Gone);
             self.all.remove(&id);
             if let Some(e) = done.error {
                 eprintln!("{e}; the recording is kept in {}", backup(id).display());
@@ -451,6 +610,13 @@ impl Daemon {
         } else {
             let _ = std::fs::remove_file(backup(id));
         }
+        if placed {
+            let state = if failed { State::Failed("a part of it could not be transcribed".into()) } else { State::Text(done.text) };
+            self.text_to_app(id, &state);
+            return;
+        }
+        // A program that never answered gets it as any window does, and must not keep a place.
+        self.apps.tell(d.app.take(), id, &State::Gone);
         let parcel = Parcel { id, target: d.target.clone(), text: done.text, enter: d.enter };
         let _ = self.parcels.send(parcel);
     }
@@ -508,19 +674,36 @@ impl Daemon {
         for f in dir.flatten() {
             let name = f.file_name().to_string_lossy().to_string();
             let Some(id) = name.strip_prefix("recording-").and_then(|n| n.strip_suffix(".s16")).and_then(|n| n.parse::<u64>().ok()) else { continue };
-            let Ok(bytes) = std::fs::read(f.path()) else { continue };
-            let (mut win, mut vad) = (audio::Windows::default(), self.vad.lock().unwrap());
+            self.all.insert(id, Dictation { placed: false, ..Dictation::kept(0.0) });
+            self.replay(id);
+        }
+    }
+
+    /// Transcribes a kept recording from its start. On a thread of its own: whoever records now has
+    /// the voice detection until they stop.
+    fn replay(&self, id: u64) {
+        let (tx, jobs, vad) = (self.tx.clone(), self.jobs.clone(), self.vad.clone());
+        std::thread::spawn(move || {
+            let bytes = std::fs::read(backup(id)).unwrap_or_default();
+            let (mut win, mut vad) = (audio::Windows::default(), vad.lock().unwrap());
             for b in audio::samples(&bytes).chunks_exact(audio::BLOCK) {
                 let speech = vad.speech(b).unwrap_or(true);
                 if let Some(w) = win.feed(b, speech) {
-                    let _ = self.jobs.send(Job::Window(id, w));
+                    let _ = jobs.send(Job::Window(id, w));
                 }
             }
-            eprintln!("recovering {:.0} s of a dictation that was cut short", win.seconds());
-            let _ = self.jobs.send(Job::Finish(id, win.finish()));
-            // A window that can't exist: the text is kept, not pasted out of the blue.
-            let target = Some(hypr::Window { address: "0x0".into(), class: "recovered".into(), pid: 0, workspace: String::new(), monitor: 0, terminal: false, fullscreen: (0, 0) });
-            self.all.insert(id, Dictation { held: false, target, enter: false, control: Arc::default(), started: Instant::now(), stopped: None, seconds: win.seconds(), text: String::new() });
-        }
+            eprintln!("transcribing {:.0} s of a kept recording", win.seconds());
+            let _ = tx.send(Event::Recorded { id, seconds: win.seconds(), speech: win.heard_speech(), error: None });
+            let _ = jobs.send(Job::Finish(id, win.finish()));
+        });
+    }
+}
+
+impl Dictation {
+    /// One that is spoken already, and that a program has a place for.
+    fn kept(seconds: f32) -> Self {
+        // A window that can't exist: the text is kept, not pasted out of the blue.
+        let target = Some(hypr::Window { address: "0x0".into(), class: "recovered".into(), pid: 0, workspace: String::new(), monitor: 0, terminal: false, fullscreen: (0, 0) });
+        Dictation { held: false, target, enter: false, control: Arc::default(), started: Instant::now(), stopped: None, seconds, text: String::new(), app: None, placed: true }
     }
 }

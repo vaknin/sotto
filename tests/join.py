@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Tries Sotto with programs that join it, away from the real desktop: a display, a Hyprland and a
+microphone of its own, the engine real or broken on purpose.
+
+    tests/join.py target/release/sotto WAVS    (needs sway and an installed engine)
+
+WAVS holds a.wav and b.wav: 16 kHz mono speech with a 44-byte header, of 2 to 15 seconds.
+"""
+import json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+
+BIN, WAVS = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+ENGINE = os.path.expanduser('~/.local/share/sotto/engine')
+ONLY = sys.argv[3:]
+T = tempfile.mkdtemp(prefix='sotto-', dir='/tmp')
+RUN, HOME, DATA, SOCK = T + '/run', T + '/home', T + '/data', T + '/s.sock'
+FRONT = {'pid': 0}  # the process of the window in front
+PRESSED = []
+procs = []
+
+
+def sh(path, text):
+    open(path, 'w').write(text)
+    os.chmod(path, 0o700)
+
+
+def setup():
+    os.makedirs(RUN + '/hypr/x', mode=0o700)
+    os.makedirs(HOME + '/.local/share/sotto/engine/bin')
+    e = HOME + '/.local/share/sotto/engine'
+    for d in ('lib', 'models', 'qwen3.jinja'):
+        os.symlink(f'{ENGINE}/{d}', f'{e}/{d}')
+    # The real workers, unless the file "broken" is there; each answer takes as long as "slow" says.
+    for w in ('asr-worker', 'cleanup-worker-vulkan'):
+        sh(f'{e}/bin/{w}', f'''#!/usr/bin/env python3
+import os, subprocess, sys, time
+p = subprocess.Popen(['{ENGINE}/bin/{w}'] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+print(p.stdout.readline(), end='', flush=True)
+for line in sys.stdin:
+    if '{w}' == 'asr-worker':
+        if os.path.exists('{T}/slow'): time.sleep(float(open('{T}/slow').read()))
+        if os.path.exists('{T}/broken'):
+            print('{{"error":"broken on purpose"}}', flush=True); continue
+    p.stdin.write(line); p.stdin.flush(); print(p.stdout.readline(), end='', flush=True)
+''')
+    # Speaks the file that "says" names, at the speed of speech, then is quiet until it is killed.
+    sh(T + '/mic', f'''#!/usr/bin/env python3
+import os, random, sys, time
+pcm = open(open('{T}/says').read().strip(), 'rb').read()[44:]
+out, at, start = sys.stdout.buffer, 0, time.time()
+while True:
+    b = pcm[at:at + 1024]
+    b += b''.join(random.randint(-20, 20).to_bytes(2, 'little', signed=True) for _ in range((1024 - len(b)) // 2))
+    at += 1024
+    out.write(b); out.flush()
+    time.sleep(max(0, start + at / 32000 - time.time()))
+''')
+    env = dict(os.environ, XDG_RUNTIME_DIR=RUN, WLR_BACKENDS='headless', WLR_RENDERER='pixman', WLR_LIBINPUT_NO_DEVICES='1')
+    for k in ('WAYLAND_DISPLAY', 'DISPLAY', 'SWAYSOCK', 'HYPRLAND_INSTANCE_SIGNATURE', 'DBUS_SESSION_BUS_ADDRESS'):
+        env.pop(k, None)
+    open(T + '/sway', 'w').write('xwayland disable\n')
+    procs.append(subprocess.Popen(['sway', '-c', T + '/sway'], env=env, stdout=subprocess.DEVNULL, stderr=open(T + '/sway.log', 'w')))
+    threading.Thread(target=hyprland, daemon=True).start()
+    for _ in range(100):
+        found = [f for f in os.listdir(RUN) if f.startswith('wayland-') and not f.endswith('.lock')]
+        if found: break
+        time.sleep(0.05)
+    env.update(WAYLAND_DISPLAY=found[0], HOME=HOME, SOTTO_DATA=DATA, SOTTO_SOCKET=SOCK, SOTTO_MIC=f"python3 {T}/mic", SOTTO_VERBOSE='1', HYPRLAND_INSTANCE_SIGNATURE='x')
+    return env
+
+
+def hyprland():
+    s = socket.socket(socket.AF_UNIX); s.bind(RUN + '/hypr/x/.socket.sock'); s.listen()
+    while True:
+        c, _ = s.accept()
+        q = c.recv(65536).decode()
+        w = {'address': '0xabc%d' % FRONT['pid'], 'class': 'Test', 'pid': FRONT['pid'], 'workspace': {'name': '1'}, 'monitor': 0, 'tags': ['terminal'], 'fullscreen': 0, 'fullscreenClient': 0}
+        a = {'j/activewindow': json.dumps(w), 'j/clients': json.dumps([w]), 'j/monitors': '[]', '/locked': 'false'}.get(q, 'ok' if q.startswith('/eval') else 'no')
+        if 'send_key_state' in q and "state='down'" in q: PRESSED.append(q)
+        c.sendall(a.encode()); c.close()
+
+
+class Sotto:
+    def __init__(self, env):
+        self.env = env
+        self.log = open(T + '/sotto.log', 'a')
+        self.start()
+
+    def start(self):
+        self.p = subprocess.Popen([BIN, 'daemon'], env=self.env, stdout=self.log, stderr=self.log)
+        procs.append(self.p)
+        for _ in range(200):
+            if os.path.exists(SOCK) and self('status', quiet=True): return
+            time.sleep(0.05)
+        raise SystemExit('Sotto did not start: ' + open(T + '/sotto.log').read())
+
+    def __call__(self, what, quiet=False):
+        try:
+            s = socket.socket(socket.AF_UNIX); s.connect(SOCK); s.sendall(what.encode() + b'\n')
+            return s.makefile().readline().strip()
+        except OSError:
+            if quiet: return ''
+            raise
+
+    def kill(self):
+        self.p.kill(); self.p.wait()
+
+
+class App:
+    """What a program that joins does, by hand."""
+    def __init__(self, wants=()):
+        self.s = socket.socket(socket.AF_UNIX); self.s.connect(SOCK)
+        self.say('join ' + json.dumps({'pid': os.getpid(), 'wants': list(wants)}))
+        self.f = self.s.makefile()
+
+    def say(self, line): self.s.sendall(line.encode() + b'\n')
+
+    def next(self, state, within=30):
+        self.s.settimeout(within)
+        try: got = json.loads(self.f.readline() or '{}')
+        except TimeoutError: got = {}
+        assert got.get('state') == state, f'waited for {state}, got {got or "nothing"}'
+        return got
+
+    def quiet(self, for_s):
+        self.s.settimeout(for_s)
+        try: raise AssertionError('not quiet: ' + self.f.readline())
+        except TimeoutError: self.f = self.s.makefile()
+
+    def close(self): self.s.shutdown(socket.SHUT_RDWR); self.s.close()
+
+
+def speak(which): open(T + '/says', 'w').write(f'{WAVS}/{which}.wav')
+def flag(name, words=None):
+    if words is None:
+        if os.path.exists(f'{T}/{name}'): os.unlink(f'{T}/{name}')
+    else: open(f'{T}/{name}', 'w').write(words)
+def history(id):
+    out = {}
+    for l in open(DATA + '/history.jsonl'):
+        e = json.loads(l)
+        if e['id'] == id: out.update({k: v for k, v in e.items() if v or k == 'outcome'})
+    return out
+def sound(id): return os.path.exists(f'{DATA}/recording-{id}.s16')
+def until(what, within=20):
+    end = time.time() + within
+    while time.time() < end:
+        if what(): return
+        time.sleep(0.05)
+    raise AssertionError('it never came to it')
+
+
+def record(sotto, app, which, seconds, stop='toggle'):
+    speak(which)
+    sotto('toggle')
+    id = app.next('recording')['id']
+    app.say(f'placed {id}')
+    time.sleep(seconds)
+    sotto(stop)
+    return id
+
+
+# ---- What has to hold ----
+
+def the_text_goes_to_its_place_and_is_not_pasted(sotto):
+    app = App()
+    id = record(sotto, app, 'a', 3, 'send')
+    assert app.next('writing') == {'id': id, 'state': 'writing', 'enter': True}
+    text = app.next('text')['text']
+    assert 'button' in text and not PRESSED, (text, PRESSED)
+    app.say(f'taken {id}')
+    until(lambda: history(id)['outcome'] == 'sent' and sotto('status') == 'idle')
+    assert not sound(id)
+    app.close()
+
+
+def a_second_one_is_recorded_while_the_first_is_written(sotto):
+    flag('slow', '4')
+    app = App()
+    one = record(sotto, app, 'a', 3, 'send'); app.next('writing')
+    two = record(sotto, app, 'b', 2); app.next('writing')
+    assert two != one
+    first, second = app.next('text'), app.next('text')
+    assert (first['id'], second['id']) == (one, two) and first['text'] != second['text']
+    app.say(f'taken {one}'); app.say(f'taken {two}'); app.close()
+
+
+def what_fails_keeps_its_sound_and_is_tried_again(sotto):
+    flag('broken', '')
+    app = App()
+    id = record(sotto, app, 'a', 3); app.next('writing')
+    app.next('failed'); assert sound(id)
+    app.say(f'again {id}'); app.next('writing'); app.next('failed'); assert sound(id)
+    flag('broken')
+    # Asked for again while another is being spoken: Sotto still hears every command.
+    speak('b'); sotto('toggle'); two = app.next('recording')['id']; app.say(f'placed {two}')
+    app.say(f'again {id}'); app.next('writing')
+    time.sleep(1); assert sotto('status') == 'recording'
+    sotto('toggle'); app.next('writing')
+    got = {}
+    for _ in range(2):
+        a = app.next('text'); got[a['id']] = a['text']; app.say(f'taken {a["id"]}')
+    assert 'button' in got[id] and two in got
+    until(lambda: not sound(id)); app.close()
+
+
+def a_program_that_starts_again_gets_what_it_missed(sotto):
+    flag('slow', '1')
+    app = App()
+    one = record(sotto, app, 'a', 3); app.next('writing'); app.close()
+    until(lambda: 'text' in history(one)); until(lambda: sotto('status') == 'idle')
+    app = App([one, 12345])
+    assert 'button' in app.next('text')['text']; app.next('nothing'); app.say(f'taken {one}')
+    # And one that comes back while it is still being spoken, or written.
+    speak('a'); sotto('toggle'); two = app.next('recording')['id']; app.say(f'placed {two}'); time.sleep(0.5); app.close()
+    app = App([two]); app.next('recording'); time.sleep(2); sotto('toggle'); app.next('writing'); app.close()
+    app = App([two]); app.next('writing'); assert 'button' in app.next('text')['text']
+    # Not taken yet: it is told again.
+    app.close(); app = App([two]); assert 'button' in app.next('text')['text']
+    app.say(f'taken {two}'); app.close(); assert not PRESSED
+
+
+def sotto_that_dies_while_one_is_spoken_loses_nothing(sotto):
+    app = App(); speak('a'); sotto('toggle'); id = app.next('recording')['id']; app.say(f'placed {id}')
+    time.sleep(3); sotto.kill(); sotto.start()
+    app = App([id]); app.next('writing'); assert 'button' in app.next('text')['text']
+    app.say(f'taken {id}'); app.close(); assert not PRESSED
+
+
+def a_cancelled_one_and_a_quiet_one_leave_no_text(sotto):
+    app = App(); speak('a'); sotto('toggle'); id = app.next('recording')['id']; app.say(f'placed {id}')
+    time.sleep(1); sotto('cancel'); app.next('gone'); until(lambda: not sound(id))
+    open(T + '/none', 'wb').write(b'0' * 44); open(T + '/says', 'w').write(T + '/none')
+    sotto('toggle'); id = app.next('recording')['id']; app.say(f'placed {id}')
+    time.sleep(2); sotto('toggle'); app.next('writing'); assert app.next('nothing')['id'] == id
+    app.close()
+
+
+def a_place_that_was_deleted_leaves_the_text_in_the_history(sotto):
+    app = App(); id = record(sotto, app, 'a', 3); app.next('writing'); app.say(f'dropped {id}')
+    until(lambda: history(id).get('outcome') == 'not pasted') if os.path.exists(DATA + '/history.jsonl') else None
+    assert 'button' in history(id)['text'] and not PRESSED; app.close()
+
+
+def another_window_or_a_program_that_never_answers_is_pasted_into_as_before(sotto):
+    app = App()
+    FRONT['pid'] = procs[0].pid  # not above this process
+    speak('a'); sotto('toggle'); time.sleep(3); sotto('toggle'); app.quiet(3)
+    until(lambda: PRESSED); assert "key='V'" in PRESSED[0]
+    until(lambda: sotto('status') == 'idle')
+    PRESSED.clear(); FRONT['pid'] = os.getppid()
+    sotto('toggle'); app.next('recording'); time.sleep(3); sotto('send'); app.next('writing'); app.next('gone')
+    until(lambda: PRESSED); until(lambda: sotto('status') == 'idle'); app.close()
+
+
+def main():
+    env = setup(); bad = 0
+    sotto = Sotto(env)
+    tests = [f for n, f in globals().items() if callable(f) and getattr(f, '__code__', None) and f.__code__.co_varnames[:1] == ('sotto',) and n != 'record']
+    for t in tests:
+        if ONLY and t.__name__ not in ONLY: continue
+        flag('slow'); flag('broken'); PRESSED.clear(); FRONT['pid'] = os.getppid()
+        try: t(sotto); print('ok   ', t.__name__, flush=True)
+        except Exception as e: bad += 1; print('WRONG', t.__name__, '-', type(e).__name__, e, flush=True)
+        sotto('cancel'); until(lambda: sotto('status') == 'idle', 40)
+    for p in reversed(procs): p.kill()
+    if bad: print('logs in', T)
+    else: shutil.rmtree(T)
+    sys.exit(bool(bad))
+
+
+main()

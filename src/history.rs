@@ -49,7 +49,9 @@ pub fn list() -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     for e in std::fs::read_to_string(file()).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Entry>(l).ok()) {
         match out.iter_mut().rev().find(|x| x.id == e.id) {
-            Some(x) => x.outcome = e.outcome,
+            Some(x) if e.text.is_empty() => x.outcome = e.outcome,
+            // Transcribed once more, now whole.
+            Some(x) => *x = e,
             None => out.push(e),
         }
     }
