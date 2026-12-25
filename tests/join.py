@@ -82,7 +82,7 @@ def hyprland():
         if 'send_key_state' in q and "state='down'" in q:
             PRESSED.append(q)
             # The window in front takes the paste.
-            if "key='V'" in q: subprocess.Popen(['wl-paste', '-n'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if "key='code:55'" in q: subprocess.Popen(['wl-paste', '-n'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         c.sendall(a.encode()); c.close()
 
 
@@ -289,8 +289,8 @@ def each_key_presses_its_own_after_the_text(sotto):
     for stop, mods in (('toggle', None), ('send', ''), ('send-done', '')):
         PRESSED.clear(); speak('a'); sotto('toggle'); time.sleep(2); sotto(stop)
         until(lambda: sotto('status') == 'idle')
-        returns = [p for p in PRESSED if "key='Return'" in p]
-        assert "key='V'" in PRESSED[0] and len(returns) == (mods is not None), PRESSED
+        returns = [p for p in PRESSED if "key='code:36'" in p]
+        assert "key='code:55'" in PRESSED[0] and len(returns) == (mods is not None), PRESSED
         assert not returns or f"mods='{mods}'" in returns[0], returns
     # A held key only pastes, whatever ends it.
     speak('a'); sotto('start'); time.sleep(2); PRESSED.clear(); sotto('stop')
@@ -348,7 +348,7 @@ def another_window_or_a_program_that_never_answers_is_pasted_into_as_before(sott
     app = App()
     FRONT['pid'] = procs[0].pid  # not above this process
     speak('a'); sotto('toggle'); time.sleep(3); sotto('toggle'); app.quiet(3)
-    until(lambda: PRESSED); assert "key='V'" in PRESSED[0]
+    until(lambda: PRESSED); assert "key='code:55'" in PRESSED[0]
     until(lambda: sotto('status') == 'idle')
     PRESSED.clear(); FRONT['pid'] = os.getppid()
     sotto('toggle'); app.next('recording'); time.sleep(3); sotto('send'); app.next('writing'); app.next('gone')

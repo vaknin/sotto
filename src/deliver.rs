@@ -19,11 +19,16 @@ pub enum Missed {
     NotTaken,
 }
 
-fn keys(w: &Window) -> (&'static str, &'static str) {
+const V: u32 = 47;
+const INSERT: u32 = 110;
+const RETURN: u32 = 28;
+
+/// The modifiers and the evdev code of the key that paste in this window.
+fn keys(w: &Window) -> (&'static str, u32) {
     match w.class.to_lowercase().as_str() {
-        "emacs" | "gvim" | "neovide" | "xterm" | "urxvt" | "st-256color" => ("SHIFT", "Insert"),
-        _ if w.terminal => ("CTRL SHIFT", "V"),
-        _ => ("CTRL", "V"),
+        "emacs" | "gvim" | "neovide" | "xterm" | "urxvt" | "st-256color" => ("SHIFT", INSERT),
+        _ if w.terminal => ("CTRL SHIFT", V),
+        _ => ("CTRL", V),
     }
 }
 
@@ -64,7 +69,7 @@ pub fn deliver(screen: &Screen, target: Option<&Window>, text: &str, press: Pres
     if taken && press != Press::Nothing {
         // The app has the text but may still be putting it in.
         std::thread::sleep(Duration::from_millis(120 + (text.len() as u64 / 20).min(400)));
-        hypr::press(&window.address, "", "Return");
+        hypr::press(&window.address, "", RETURN);
     }
     let screen = screen.clone();
     std::thread::sleep(Duration::from_millis(150));
@@ -73,10 +78,11 @@ pub fn deliver(screen: &Screen, target: Option<&Window>, text: &str, press: Pres
 }
 
 fn paste_by_relay(screen: &Screen, window: &Window) -> bool {
-    let (mods, key) = match keys(window) {
-        ("CTRL SHIFT", _) => (5, 47),
-        ("SHIFT", _) => (1, 110),
-        _ => (4, 47),
+    let (mods, key) = keys(window);
+    let mods = match mods {
+        "CTRL SHIFT" => 5,
+        "SHIFT" => 1,
+        _ => 4,
     };
     let moment = Instant::now();
     if !relay::paste(&window.address, mods, key) {

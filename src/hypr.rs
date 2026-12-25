@@ -140,8 +140,11 @@ pub fn show_workspace(name: &str) -> String {
     format!("hl.dispatch(hl.dsp.focus({{workspace='{kind}{name}'}}));")
 }
 
-pub fn press(address: &str, mods: &str, key: &str) -> bool {
-    let send = |state| format!("hl.dispatch(hl.dsp.send_key_state({{mods='{mods}', key='{key}', state='{state}', window='address:{address}'}}))");
+/// Presses a key given by its evdev code. A name would not do: Hyprland looks it up in the active
+/// layout, and "V" is on no key of a Hebrew one.
+pub fn press(address: &str, mods: &str, key: u32) -> bool {
+    let code = key + 8; // xkb counts from 8
+    let send = |state| format!("hl.dispatch(hl.dsp.send_key_state({{mods='{mods}', key='code:{code}', state='{state}', window='address:{address}'}}))");
     let down = eval(&send("down"));
     std::thread::sleep(Duration::from_millis(12));
     eval(&send("up")) && down
